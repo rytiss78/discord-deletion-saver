@@ -1,0 +1,9 @@
+{
+  "name": "discord-deletion-saver",
+  "private": true,
+  "scripts": { "test": "node --test" },
+  "devDependencies": {
+    "fake-indexeddb": "6.2.9",
+    "jsdom": "31.3.0"
+  }
+}

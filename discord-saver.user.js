@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Discord Deletion Saver
 // @namespace    strata.workspace
-// @version      1.7
-// @description  Saves every deleted Discord message (and its photos) to a folder on your computer
+// @version      1.8.0
+// @description  Saves observed Discord deletions and available photos to a folder on your computer
 // @match        https://discord.com/*
 // @run-at       document-idle
+// @noframes
 // @grant        none
 // ==/UserScript==
 (() => {
@@ -20,8 +21,23 @@
       rq.onerror = () => rej(rq.error);
     }));
     return {
-      async get(k) { const db = await open(); return new Promise(res => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result ?? null); r.onerror = () => res(null); }); },
-      async set(k, v) { const db = await open(); return new Promise(res => { const r = db.transaction('kv', 'readwrite').objectStore('kv').put(v, k); r.onsuccess = r.onerror = () => res(); }); }
+      async get(key) {
+        const db = await open();
+        return new Promise((resolve, reject) => {
+          const req = db.transaction('kv').objectStore('kv').get(key);
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => reject(req.error);
+        });
+      },
+      async set(key, value) {
+        const db = await open();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction('kv', 'readwrite');
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error);
+          tx.objectStore('kv').put(value, key);
+        });
+      }
     };
   })();
   const DIR_KEY = 'folderHandle';
@@ -43,14 +59,18 @@
 
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const sanitize = (s) => String(s || '').replace(/[^\w.\- ]/g, '_').slice(0, 100);
-  const t = (ts) => new Date(ts).toISOString().slice(11, 16);
-  const dstr = (ts) => { const d = new Date(ts); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + t(ts); };
+  let storageError = '', diskError = '';
+  let historyLoaded = false;
+  function storageFailed(error) {
+    storageError = 'Browser storage error. Changes may not survive reload. ' + String(error);
+    render();
+  }
 
   // ---------- folder (File System Access API) ----------
   async function ensureDirs() {
     if (!dirHandle) return false;
     try { imagesDir = await dirHandle.getDirectoryHandle('images', { create: true }); return true; }
-    catch (e) { return false; }
+    catch (e) { imagesDir = null; diskError = String(e); return false; }
   }
   async function folderReady() {
     if (!dirHandle) return false;
@@ -65,35 +85,88 @@
   async function chooseFolder() {
     try {
       const h = await window.showDirectoryPicker({ id: 'discord-deletions', mode: 'readwrite' });
+      if (writing) await writing;
+      if (processing.size) {
+        diskError = 'Wait for photo downloads to finish before changing folders.';
+        render();
+        return;
+      }
+      releasePreviews();
+      imagesDir = null;
       dirHandle = h;
-      await idb.set(DIR_KEY, h);
+      await idb.set(DIR_KEY, h).catch(storageFailed);
       if (!(await requestAccess())) { render(); return; } // user must click "Allow" next
-      if (await ensureDirs()) { await backfill(); }
+      await ensureDirs();
+      await flush();
       render();
-    } catch (e) { /* picker cancelled */ }
+    } catch (e) { if (e.name !== 'AbortError') { diskError = String(e); render(); } }
   }
 
   // ---------- writing to disk ----------
+  async function writeFile(handle, data, appendAt = null) {
+    const stream = await handle.createWritable({ keepExistingData: appendAt !== null });
+    try {
+      if (appendAt !== null) await stream.seek(appendAt);
+      await stream.write(data);
+      await stream.close();
+    } catch (error) {
+      await stream.abort().catch(() => {});
+      throw error;
+    }
+  }
+
   async function writeJsonl(batch) {
     const fh = await dirHandle.getFileHandle('deleted-messages.jsonl', { create: true });
     const file = await fh.getFile();
-    const existing = (await file.text()).replace(/\n*$/, '');
-    // Dedupe against what's already on disk: a crash between writing and marking a record
-    // "saved" would otherwise make backfill() append the same message a second time.
     const have = new Set();
-    if (existing) for (const line of existing.split('\n')) {
-      try { const r = JSON.parse(line); if (r && r.id) have.add(r.id); } catch (e) { }
+    // Scan incrementally so large archives don't need a second in-memory copy.
+    function index(line) {
+      try {
+        const record = JSON.parse(line);
+        if (record?.id) have.add(record.id);
+      } catch { /* preserve malformed lines as-is */ }
     }
-    const fresh = batch.filter(r => r && r.id && !have.has(r.id));
-    if (!fresh.length) return;
-    const w = await fh.createWritable();
-    await w.write((existing ? existing + '\n' : '') + fresh.map(r => JSON.stringify(r)).join('\n') + '\n');
-    await w.close();
+    const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+    let tail = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const lines = (tail + value).split('\n');
+        tail = lines.pop();
+        lines.forEach(index);
+      }
+    } finally { reader.releaseLock(); }
+    if (tail) index(tail);
+    const lines = [];
+    for (const record of batch) {
+      if (!record.id || have.has(record.id)) continue;
+      have.add(record.id);
+      lines.push(JSON.stringify({ ...record, saved: true }));
+    }
+    if (lines.length) await writeFile(fh, (tail ? '\n' : '') + lines.join('\n') + '\n', file.size);
   }
-  async function saveImage(rec, att) {
-    const isImg = (att.content_type || '').startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(att.filename || '');
-    if (!isImg) return null;
-    const name = `${rec.id}_${sanitize(att.filename || 'image')}`;
+
+  function isImage(att) {
+    return /^image\/(png|jpeg|gif|webp|bmp|avif)$/i.test(att.content_type || '') ||
+      /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(att.filename || '');
+  }
+  // Limit simultaneous network requests and image blobs during large deletions.
+  const photoQueue = [];
+  let activePhotos = 0;
+  async function saveImage(rec, att, index) {
+    if (activePhotos >= 4) await new Promise(resolve => photoQueue.push(resolve));
+    else activePhotos++;
+    try { return await downloadPhoto(rec, att, index); }
+    finally {
+      if (photoQueue.length) photoQueue.shift()();
+      else activePhotos--;
+    }
+  }
+  async function downloadPhoto(rec, att, index) {
+    const filename = sanitize(att.filename || 'image');
+    const suffix = /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(filename) ? '' : '.bin';
+    const name = [sanitize(rec.id), index, filename + suffix].join('_');
     // Candidate URLs: signed proxy first, then the plain URL. Fetched WITHOUT credentials —
     // Discord's CDN only allows anonymous cross-origin reads (Access-Control-Allow-Origin:*),
     // so a credentialed fetch is CORS-blocked. Try each in turn; first HTTP 200 wins.
@@ -102,14 +175,14 @@
     addUrl(att.proxy_url); addUrl(att.url);
     for (const url of urls) {
       try {
-        const r = await fetch(url);
+        const source = new URL(url);
+        if (source.protocol !== 'https:' || !['media.discordapp.net', 'cdn.discordapp.com'].includes(source.hostname)) continue;
+        const r = await fetch(source, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(15000) });
         if (!r.ok) continue;
         const blob = await r.blob();
         if (dirHandle && imagesDir && await folderReady()) {
           const fh = await imagesDir.getFileHandle(name, { create: true });
-          const w = await fh.createWritable();
-          await w.write(blob);
-          await w.close();
+          await writeFile(fh, blob);
           return 'images/' + name;
         }
         // fallback: no folder set yet -> normal browser download
@@ -123,28 +196,44 @@
     }
     return null;
   }
-  async function flush() {
-    flushTimer = null;
-    if (!pending.length || !(dirHandle && await folderReady() && await ensureDirs())) return;
-    const batch = pending.splice(0, pending.length);
-    try {
-      await writeJsonl(batch);
+  let writing = null;
+  const processing = new Set();
+  async function drain() {
+    diskError = '';
+    if (!pending.length || !await folderReady()) return;
+    // A missing images directory should not prevent writing message text.
+    if (!imagesDir) await ensureDirs();
+    while (true) {
+      const batch = pending.filter(r => !processing.has(r));
+      if (!batch.length) return;
+      const write = () => writeJsonl(batch);
+      if (navigator.locks) await navigator.locks.request('nmSaver-jsonl', write);
+      else await write();
+      const done = new Set(batch);
+      pending = pending.filter(r => !done.has(r));
       batch.forEach(r => { r.saved = true; });
       await persistRecords();
-      render();
-    } catch (e) { pending.unshift(...batch); }
+    }
   }
-  async function backfill() { // write everything saved while the folder was missing
-    pending = records.filter(r => !r.saved).slice();
-    await flush();
-    await persistRecords();
-    render();
+  function flush() {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    if (!writing) writing = drain().catch(error => {
+      diskError = String(error);
+    }).finally(() => {
+      writing = null;
+      render();
+    });
+    return writing;
   }
   function queueFlush() {
-    if (!flushTimer) flushTimer = setTimeout(flush, 2000);
+    if (!flushTimer) flushTimer = setTimeout(flush, 1500);
   }
-  async function persistRecords() {
-    await idb.set(REC_KEY, records.slice(0, MAX_REC));
+  function persistRecords() {
+    if (!historyLoaded) return Promise.resolve();
+    // Keep unsaved records even after they leave the visible history.
+    const visible = new Set(records);
+    return idb.set(REC_KEY, records.concat(pending.filter(r => !visible.has(r)))).catch(storageFailed);
   }
 
   // ---------- delete capture ----------
@@ -156,17 +245,20 @@
   const CACHE_MAX = 3000;
   const seenDeletes = new Set();  // dedupe guard
 
-  function slimMessage(m) {
+  function slimMessage(m, previous) {
     if (!m || typeof m !== 'object') return null;
     if (typeof m.toJS === 'function') { try { m = m.toJS(); } catch (e) { return null; } } // Immutable Record -> plain
     if (!m.id || !m.channel_id) return null;
-    const a = m.author || {};
+    const a = { ...previous?.author, ...m.author };
+    const attachments = m.attachments ?? previous?.attachments ?? [];
+    const content = m.content ?? previous?.content ?? '';
+    const flags = m.flags ?? previous?.flags ?? 0;
     return {
-      id: m.id, channel_id: m.channel_id, guild_id: m.guild_id || null,
-      content: m.content || '', flags: m.flags || 0, type: m.type,
-      timestamp: m.timestamp, edited_timestamp: m.edited_timestamp || null,
+      id: m.id, channel_id: m.channel_id, guild_id: m.guild_id ?? previous?.guild_id ?? null,
+      content, flags, type: m.type,
+      timestamp: m.timestamp ?? previous?.timestamp, edited_timestamp: m.edited_timestamp ?? previous?.edited_timestamp ?? null,
       author: { id: a.id, username: a.username, global_name: a.global_name || null, discriminator: a.discriminator, bot: !!a.bot },
-      attachments: (m.attachments || []).map(x => ({
+      attachments: Array.from(attachments, x => ({
         id: x.id, filename: x.filename, url: x.url, proxy_url: x.proxy_url,
         content_type: x.content_type || null, size: x.size || 0
       }))
@@ -174,10 +266,10 @@
   }
 
   function rememberMessage(m) {
-    const s = slimMessage(m);
+    const s = slimMessage(m, msgCache.get(m?.channel_id + ':' + m?.id));
     if (!s) return;
     const key = s.channel_id + ':' + s.id;
-    msgCache.delete(key); // keep Map order = most-recent-first
+    msgCache.delete(key); // keep Map order = oldest first
     msgCache.set(key, s);
     if (msgCache.size > CACHE_MAX) msgCache.delete(msgCache.keys().next().value);
   }
@@ -185,7 +277,20 @@
   function resolveMessage(channelId, id) {
     let m = null;
     try { if (msgStore) m = msgStore.getMessage(channelId, id); } catch (e) { }
-    return slimMessage(m) || msgCache.get(channelId + ':' + id) || null;
+    const cached = msgCache.get(channelId + ':' + id);
+    return slimMessage(m, cached) || cached || null;
+  }
+
+  let refreshQueued = false;
+  function refreshHistory() {
+    if (refreshQueued) return;
+    refreshQueued = true;
+    queueMicrotask(() => {
+      refreshQueued = false;
+      persistRecords();
+      if (historyLoaded) idb.set(ACK_KEY, ackCount).catch(storageFailed);
+      render();
+    });
   }
 
   async function saveDeletedMessage(m, fallback) {
@@ -197,53 +302,57 @@
         id: src.id || fallback.id,
         guild: src.guild_id || fallback.guildId || null,
         channel: src.channel_id || fallback.channelId,
-        author: src.author ? (src.author.global_name || src.author.username || src.author.id) : '?',
-        content: (src.content || '').slice(0, 2000),
+        author: src.author ? (src.author.global_name || src.author.username || src.author.id || "?") : '?',
+        content: src.content || '',
         attachments: (src.attachments || []).map(a => a.filename),
         images: [],
         imgFail: 0,
-        edited: !!(src.edited_timestamp && src.timestamp && src.edited_timestamp > src.timestamp),
+        edited: !!src.edited_timestamp,
         unavailable: !m // deleted message we never saw the content of
       };
-      for (const att of (src.attachments || [])) {
-        const saved = await saveImage(rec, att);
-        if (saved) rec.images.push(saved); else rec.imgFail++;
-      }
+      const photos = (src.attachments || []).filter(isImage);
+      rec.imgFail = photos.length;
       records.unshift(rec);
-      if (records.length > MAX_REC) records.length = MAX_REC;
-      pending.push(rec);
-      queueFlush();
-      persistRecords();
-      render();
-    } catch (e) { lastErr = String((e && e.stack) || e); console.warn('saver:', e); }
-  }
-
-  async function onMessageDelete(payload) {
-    try {
-      const { channelId, id, guildId } = payload || {};
-      lastDelete = { channelId, id, guildId: guildId || null, at: Date.now() };
-      if (!channelId || !id || seenDeletes.has(id)) return;
-      seenDeletes.add(id);
-      if (seenDeletes.size > 5000) seenDeletes.delete(seenDeletes.values().next().value);
-      const m = resolveMessage(channelId, id);
-      msgCache.delete(channelId + ':' + id);
-      await saveDeletedMessage(m, { id, channelId, guildId });
-    } catch (e) { lastErr = String((e && e.stack) || e); console.warn('saver:', e); }
-  }
-
-  async function onMessageDeleteBulk(payload) {
-    try {
-      const { channelId, ids, guildId } = payload || {};
-      if (!channelId || !Array.isArray(ids)) return;
-      for (const id of ids) {
-        if (seenDeletes.has(id)) continue;
-        seenDeletes.add(id);
-        const m = resolveMessage(channelId, id);
-        msgCache.delete(channelId + ':' + id);
-        await saveDeletedMessage(m, { id, channelId, guildId });
+      if (records.length > MAX_REC) {
+        records.pop();
+        ackCount = Math.max(0, ackCount - 1);
       }
-      if (seenDeletes.size > 5000) seenDeletes.delete(seenDeletes.values().next().value);
-    } catch (e) { lastErr = String((e && e.stack) || e); console.warn('saver:', e); }
+      pending.push(rec);
+      refreshHistory();
+      if (photos.length) {
+        processing.add(rec);
+        try {
+          for (const [index, att] of photos.entries()) {
+            const saved = await saveImage(rec, att, index);
+            if (saved) {
+              rec.images.push(saved);
+              rec.imgFail--;
+            }
+          }
+        } finally {
+          processing.delete(rec);
+          refreshHistory();
+        }
+      }
+    } catch (error) { lastErr = String(error); }
+    finally { queueFlush(); }
+  }
+
+  function onMessageDelete(payload) {
+    const { channelId, id, guildId } = payload || {};
+    if (!channelId || !id || seenDeletes.has(id)) return;
+    lastDelete = { channelId, id, guildId: guildId || null, at: Date.now() };
+    seenDeletes.add(id);
+    if (seenDeletes.size > 5000) seenDeletes.delete(seenDeletes.values().next().value);
+    const m = resolveMessage(channelId, id);
+    msgCache.delete(channelId + ':' + id);
+    void saveDeletedMessage(m, { id, channelId, guildId });
+  }
+
+  function onMessageDeleteBulk(payload) {
+    // Resolve every message before Discord's original dispatch removes the batch.
+    if (!Array.isArray(payload?.ids)) return;
+    for (const id of payload.ids) onMessageDelete({ ...payload, id });
   }
 
   // ---------- flux capture ----------
@@ -305,7 +414,6 @@
     }
 
     if (d.__nmSaverPatched) { subscribed = true; return true; }
-    d.__nmSaverPatched = true;
     const orig = d.dispatch;
     d.dispatch = function (...args) {
       try {
@@ -317,6 +425,7 @@
       } catch (e) { lastErr = String((e && e.stack) || e); }
       return orig.apply(d, args); // always forward — never break Discord
     };
+    d.__nmSaverPatched = true;
     subscribed = true;
     return true;
   }
@@ -378,23 +487,35 @@
       <div id="nds-body">
         <div id="nds-status"></div>
         <div class="nds-row" id="nds-actions"></div>
+        <input id="nds-search" type="search" aria-label="Search history" placeholder="Search messages, authors, channels or files" style="box-sizing:border-box;width:100%;margin-bottom:10px;padding:9px;background:#1e1f22;color:inherit;border:1px solid #52555c;border-radius:6px">
         <div id="nds-list"></div>
       </div>`;
     document.body.appendChild(panel);
     listEl = panel.querySelector('#nds-list');
     statusEl = panel.querySelector('#nds-status');
+    panel.querySelector('#nds-search').addEventListener('input', render);
     listEl.addEventListener('click', (e) => {
       const im = e.target.closest('img[data-path]');
-      if (im && im.src) window.open(im.src, '_blank');
+      if (!im?.src) return;
+      // Keep local files in an image context, even if a file was replaced on disk.
+      const dialog = document.createElement('dialog');
+      const photo = document.createElement('img');
+      photo.src = im.src;
+      photo.style.cssText = 'max-width:85vw;max-height:85vh;display:block';
+      dialog.appendChild(photo);
+      dialog.addEventListener('click', () => dialog.close());
+      dialog.addEventListener('close', () => dialog.remove());
+      document.body.appendChild(dialog);
+      dialog.showModal();
     });
 
     btn.addEventListener('click', () => {
       panelOpen = !panelOpen;
       panel.classList.toggle('open', panelOpen);
-      if (panelOpen) { ackCount = records.length; idb.set(ACK_KEY, ackCount); } // opening = "I've checked" → badge resets
+      if (panelOpen) { ackCount = records.length; idb.set(ACK_KEY, ackCount).catch(storageFailed); } // opening = "I've checked" → badge resets
       render();
     });
-    panel.querySelector('#nds-x').addEventListener('click', () => { panelOpen = false; panel.classList.remove('open'); });
+    panel.querySelector('#nds-x').addEventListener('click', () => { panelOpen = false; panel.classList.remove('open'); render(); });
   }
 
   // ---------- server-list mounting ----------
@@ -461,9 +582,9 @@
   function ensureMount() {
     if (!mountStart) mountStart = Date.now();
     const ok = mountUI();
-    // safety net: if no server list is found within 3 minutes, float the icon at the
+    // safety net: if no server list is found within 5 seconds, float the icon at the
     // old bottom-right position instead of silently losing the feature
-    if (!ok && !mountEl.classList.contains('nds-fallback') && Date.now() - mountStart > 180000) {
+    if (!ok && !mountEl.classList.contains('nds-fallback') && Date.now() - mountStart > 5000) {
       mountEl.classList.add('nds-fallback');
       document.body.appendChild(mountEl);
     }
@@ -498,12 +619,20 @@
   }
 
   const objUrlCache = new Map(); // saved path -> object URL (for previews)
-  async function previewUrl(path) {
+  let revision = 0;
+  function releasePreviews() {
+    for (const url of objUrlCache.values()) URL.revokeObjectURL(url);
+    objUrlCache.clear();
+  }
+  async function previewUrl(path, version) {
+    if (!path.startsWith('images/')) return null;
     if (objUrlCache.has(path)) return objUrlCache.get(path);
     if (!imagesDir || !(await folderReady())) return null;
     try {
       const fh = await imagesDir.getFileHandle(path.split('/').pop());
       const f = await fh.getFile();
+      if (revision !== version) return null;
+      if (objUrlCache.has(path)) return objUrlCache.get(path);
       const u = URL.createObjectURL(f);
       objUrlCache.set(path, u);
       return u;
@@ -528,17 +657,20 @@
         ${r.images.length ? `<div class="nds-imgs">${r.images.map(p => `<img data-path="${esc(p)}" title="${esc(p)}" alt="saved photo">`).join('')}</div>` : ''}
         ${r.imgFail ? `<div class="meta">⚠ ${r.imgFail} image(s) failed to download</div>` : ''}
       </div>`;
+    det.dataset.id = r.id;
+    det.ontoggle = () => { if (det.open) fillImages(det, revision); };
     return det;
   }
 
-  async function fillImages() {
-    for (const img of listEl.querySelectorAll('img[data-path]:not([src])')) {
-      const u = await previewUrl(img.dataset.path);
+  async function fillImages(container, version) {
+    for (const img of container.querySelectorAll('img[data-path]:not([src])')) {
+      if (revision !== version) return;
+      const u = await previewUrl(img.dataset.path, version);
       if (u) img.src = u;
       else {
         const ph = document.createElement('div');
         ph.className = 'nds-ph';
-        ph.textContent = 'on disk, folder locked';
+        ph.textContent = 'Preview unavailable';
         img.replaceWith(ph);
       }
     }
@@ -553,38 +685,62 @@
     if (fresh) { badge.style.display = ''; badge.textContent = fresh > 99 ? '99+' : fresh; }
     else badge.style.display = 'none';
 
-    statusEl.className = dirHandle ? 'ok' : 'no';
-    statusEl.innerHTML = dirHandle
-      ? `Folder: <b>${esc(dirHandle.name)}</b> — messages go to <b>deleted-messages.jsonl</b>, photos to <b>images/</b>. ${pending.length ? pending.length + ' record(s) waiting to be written.' : 'All saved ✓'}`
-      : `No folder chosen yet. Messages are kept in the browser (${records.length} saved) and photos auto-download. Pick a folder to save everything directly to disk.`;
+    const version = ++revision;
+    if (!panelOpen) {
+      releasePreviews();
+      listEl.replaceChildren();
+      return;
+    }
+    const ready = await folderReady();
+    if (version !== revision) return;
+    const warnings = [
+      !subscribed && (lastErr ? 'Capture unavailable. ' + lastErr : 'Waiting for Discord events.'),
+      storageError, diskError,
+      dirHandle && !ready && 'Folder locked. Allow access to resume saving.'
+    ].filter(Boolean);
+    statusEl.className = ready && !warnings.length ? 'ok' : 'no';
+    statusEl.textContent = [
+      dirHandle ? 'Folder: ' + dirHandle.name : 'No folder selected. Photos may download separately.',
+      pending.length ? pending.length + ' waiting to be saved.' : ready ? 'No pending writes.' : '',
+      ...warnings
+    ].filter(Boolean).join(' ');
 
     const actions = panel.querySelector('#nds-actions');
     actions.innerHTML = '';
-    if (!dirHandle || !(pending.length === 0)) {
+    if (!dirHandle || (ready && pending.length)) {
       const pick = document.createElement('button');
       pick.className = 'nds-button green';
       pick.textContent = dirHandle ? '💾 Write pending now' : '📁 Choose save folder';
       pick.addEventListener('click', async () => {
         if (!dirHandle) { await chooseFolder(); }
-        else { if (!(await folderReady()) && !(await requestAccess())) { render(); return; } await ensureDirs(); await backfill(); }
+        else { if (!(await folderReady()) && !(await requestAccess())) { render(); return; } await ensureDirs(); await flush(); }
       });
       actions.appendChild(pick);
     }
-    if (dirHandle && !(await folderReady())) {
+    if (dirHandle && !ready) {
       const allow = document.createElement('button');
       allow.className = 'nds-button';
       allow.textContent = '🔓 Allow access';
-      allow.addEventListener('click', async () => { if (await requestAccess()) { await ensureDirs(); await backfill(); } render(); });
+      allow.addEventListener('click', async () => { if (await requestAccess()) { await ensureDirs(); await flush(); } render(); });
       actions.appendChild(allow);
+    }
+    if (dirHandle) {
+      const change = document.createElement('button');
+      change.className = 'nds-button';
+      change.textContent = 'Change folder';
+      change.disabled = !!writing || !!processing.size;
+      change.onclick = chooseFolder;
+      actions.appendChild(change);
     }
     const exp = document.createElement('button');
     exp.className = 'nds-button';
-    exp.textContent = '⬇ Export all (JSON)';
+    exp.textContent = '⬇ Export history + pending (JSON)';
     exp.addEventListener('click', () => {
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(records, null, 2)], { type: 'application/json' }));
+      a.href = URL.createObjectURL(new Blob([JSON.stringify([...new Set([...records, ...pending])], null, 2)], { type: 'application/json' }));
       a.download = 'deleted-messages-export.json';
       document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
     });
     actions.appendChild(exp);
 
@@ -592,48 +748,62 @@
       const clr = document.createElement('button');
       clr.className = 'nds-button';
       clr.textContent = '🧹 Clear list';
+      clr.disabled = !!writing || !!processing.size;
       clr.title = 'Remove saved entries from the browser only — files already on disk are kept';
       clr.addEventListener('click', async () => {
-        if (!confirm('Clear the saved list in the browser? Files already written to disk are NOT deleted.')) return;
+        if (writing || processing.size) return;
+        if (!confirm('Clear browser history and discard any pending records? Files already written to disk are NOT deleted.')) return;
+        releasePreviews();
         records.length = 0;
         pending.length = 0;
         ackCount = 0;
-        await idb.set(REC_KEY, []);
-        await idb.set(ACK_KEY, 0);
+        await Promise.all([idb.set(REC_KEY, []), idb.set(ACK_KEY, 0)]).catch(storageFailed);
         render();
       });
       actions.appendChild(clr);
     }
 
+    const expanded = new Set([...listEl.querySelectorAll('.nds-item[open]')].map(el => el.dataset.id));
+    const days = new Map([...listEl.querySelectorAll('.nds-day')].map(el => [el.dataset.day, el.open]));
     listEl.innerHTML = '';
     if (!records.length) {
-      listEl.innerHTML = '<div class="nds-empty">Nothing saved yet — every message deleted in Discord will appear here and on disk.</div>';
+      listEl.innerHTML = '<div class="nds-empty">No deletions recorded yet.</div>';
       return;
     }
     // group by calendar day, newest first; each day is a collapsible section
     const groups = new Map();
+    const query = panel.querySelector('#nds-search').value.trim().toLowerCase();
     for (const r of records) {
+      if (query && ![r.content, r.author, r.channel, chName(r.channel), ...r.attachments]
+        .some(value => String(value ?? '').toLowerCase().includes(query))) continue;
       const d = new Date(r.ts);
       const key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(r);
     }
+    if (!groups.size) listEl.textContent = 'No matching deletions.';
     let gi = 0;
     for (const [key, recs] of groups) {
       const det = document.createElement('details');
       det.className = 'nds-day';
-      if (gi++ === 0) det.open = true; // today open, older days collapsed
+      det.dataset.day = key;
+      det.open = days.get(key) ?? (gi === 0);
+      gi++;
       const label = new Date(key + 'T00:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
       det.innerHTML = `<summary><span>${esc(label)}</span><span class="cnt">${recs.length} deleted</span></summary>`;
-      for (const r of recs) det.appendChild(itemEl(r));
+      for (const r of recs) {
+        const item = itemEl(r);
+        item.open = expanded.has(String(r.id));
+        det.appendChild(item);
+      }
       listEl.appendChild(det);
     }
-    await fillImages();
+
   }
 
-  // ---------- debug hook (read-only inspection from the console; harmless) ----------
+  // ---------- local diagnostics ----------
   window.__nmSaver = {
-    get records() { return records; },
+    get records() { return structuredClone(records); },
     get pendingCount() { return pending.length; },
     get cacheSize() { return msgCache.size; },
     get subscribed() { return subscribed; },
@@ -641,7 +811,7 @@
     get lastErr() { return lastErr; },
     get lastDelete() { return lastDelete; },
     cacheHas: (ch, id) => msgCache.has(ch + ':' + id),
-    flushNow: async () => { if (!(await folderReady())) return 'not-ready'; await ensureDirs(); await backfill(); return 'ok'; }
+    flushNow: async () => { if (!(await folderReady())) return 'not-ready'; await ensureDirs(); await flush(); return diskError || (pending.length ? 'pending' : 'ok'); }
   };
 
   // ---------- boot ----------
@@ -654,14 +824,17 @@
         if (await folderReady()) await ensureDirs();
       }
       const loaded = (await idb.get(REC_KEY)) || [];
-      // merge, don't overwrite: a deletion captured while we were loading must survive
-      for (const r of loaded) if (!records.some(x => x.id === r.id)) records.push(r);
-      pending = records.filter(r => !r.saved).slice();
+      records = loaded;
+      pending = records.filter(r => !r.saved);
+      for (const r of records.slice(0, 5000)) seenDeletes.add(r.id);
+      records = records.slice(0, MAX_REC);
+      historyLoaded = true;
       // Badge baseline: previously-acknowledged count, or "everything already checked"
       // on first run, so old history never badges.
       const ack = await idb.get(ACK_KEY);
       ackCount = Number.isFinite(ack) ? Math.min(ack, records.length) : records.length;
-    } catch (e) { }
+    } catch (e) { storageFailed(e); }
+    if (pending.length) queueFlush();
     render();
     // mount the icon in the server list (retry until Discord renders it)
     let mtries = 0;
@@ -669,7 +842,16 @@
     tryMount();
     // subscribe (retry until Vencord/webpack is ready)
     let tries = 0;
-    const trySub = () => { if (subscribe() || ++tries > 30) return; setTimeout(trySub, 2000); };
+    const trySub = () => {
+      try {
+        if (subscribe()) { lastErr = null; render(); return; }
+      } catch (error) { lastErr = String(error); }
+      if (++tries <= 30) setTimeout(trySub, 2000);
+      else {
+        statusEl.title = lastErr || '';
+        render();
+      }
+    };
     trySub();
   }
   if (document.readyState === 'complete' || document.readyState === 'interactive') init();
